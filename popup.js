@@ -129,6 +129,7 @@ function loadCache() {
 // ── 全球指数 ──
 const INDICES = [
   { secid: '1.000001',   name: '上证' },
+  { secid: '1.000016',   name: '上证50' },
   { secid: '0.399006',   name: '创业板' },
   { secid: '1.000688',   name: '科创50' },
   { secid: '124.HSTECH', name: '恒生科技' },
@@ -721,8 +722,9 @@ if (cached) {
   renderIndices();
   render();
   setStatus(fmtClock(cached.ts) + (isTradingNow() ? ' (缓存)' : ' (休市)'));
-  // A 股不动了，但纳指日经这些还在走，指数条单独刷一下（就 1 个请求）
-  if (!isTradingNow() && Date.now() - cached.ts > CACHE_TTL) fetchIndices();
+  // 补齐缓存里缺少的指数。A 股休市时也单独刷新仍在变动的境外指数。
+  const missingIndex = INDICES.some(idx => !indicesMap[idx.secid.split('.')[1]]);
+  if (missingIndex || (!isTradingNow() && Date.now() - cached.ts > CACHE_TTL)) fetchIndices();
 } else {
   refreshAll();
 }

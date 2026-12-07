@@ -1,50 +1,115 @@
-// ── 请求工具：东财接口会限流，失败要重试，并发也要压住 ──
-const CONCURRENCY = 4;
+// ── 请求工具：行情走腾讯批量接口，东财仅保留板块资金流/K线与低频名单同步 ──
+const QT_BATCH_SIZE = 70;
+const FETCH_TIMEOUT = 6000;
 
-// push2 会整段拒连（直接空响应，不是 4xx/5xx），此时换 push2delay 顶上。
-// push2delay 对 A 股其实是实时的：返回体里 dlmkts 只标了 8/10/128 这些
-// 境外市场，沪深（0/1）不在延时名单内，两边报价实测一致。
-const HOST_FALLBACK = { 'push2.eastmoney.com': 'push2delay.eastmoney.com' };
-// 某个主机挂掉后记下替补，后续请求直接走替补，不再逐个去撞墙
-const hostSwap = {};
+// 东财 push2 经常整段拒连（空响应，不是 4xx/5xx），轮换多节点并持久化最近可用节点，
+// 避免每次重新打开 popup 又先去撞挂掉的节点。
+const EM_PUSH_HOSTS = [
+  'push2delay.eastmoney.com',
+  '82.push2.eastmoney.com',
+  '48.push2.eastmoney.com',
+  'push2.eastmoney.com',
+];
+const EM_HOST_KEY = 'a-sector-em-host-v1';
+const EM_HOST_TTL = 30 * 60 * 1000;
+
+function loadPreferredHost() {
+  try {
+    const c = JSON.parse(localStorage.getItem(EM_HOST_KEY) || 'null');
+    if (c && EM_PUSH_HOSTS.includes(c.host) && Date.now() - c.ts < EM_HOST_TTL) return c.host;
+  } catch {}
+  return null;
+}
+
+function savePreferredHost(host) {
+  if (!EM_PUSH_HOSTS.includes(host)) return;
+  try { localStorage.setItem(EM_HOST_KEY, JSON.stringify({ host, ts: Date.now() })); } catch {}
+}
+
+let preferredPushHost = loadPreferredHost();
 
 function hostCandidates(url) {
   const host = new URL(url).host;
-  const alt = HOST_FALLBACK[host];
-  if (!alt) return [url];
-  const swapped = url.replace(host, alt);
-  return hostSwap[host] ? [swapped, url] : [url, swapped];
+  if (!EM_PUSH_HOSTS.includes(host)) return [url];
+  const ordered = preferredPushHost
+    ? [preferredPushHost, ...EM_PUSH_HOSTS.filter(h => h !== preferredPushHost)]
+    : EM_PUSH_HOSTS;
+  return ordered.map(h => url.replace(host, h));
 }
 
-async function fetchJson(url, tries = 2) {
+async function fetchWithTimeout(url, timeout = FETCH_TIMEOUT) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeout);
+  try {
+    return await fetch(url, { signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchEmJson(url) {
   const urls = hostCandidates(url);
+  const triesPerUrl = urls.length > 1 ? 1 : 2;
   let lastErr;
   for (const u of urls) {
-    for (let i = 0; i < tries; i++) {
+    for (let i = 0; i < triesPerUrl; i++) {
       try {
-        const res = await fetch(u);
+        const res = await fetchWithTimeout(u);
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const json = await res.json();
-        if (u !== url) hostSwap[new URL(url).host] = true;
+        const usedHost = new URL(u).host;
+        if (EM_PUSH_HOSTS.includes(usedHost)) {
+          preferredPushHost = usedHost;
+          savePreferredHost(usedHost);
+        }
         return json;
       } catch (e) {
         lastErr = e;
-        if (i < tries - 1) await new Promise(r => setTimeout(r, 250 * (i + 1)));
+        if (i < triesPerUrl - 1) await new Promise(r => setTimeout(r, 300 * (i + 1)));
       }
     }
   }
   throw lastErr;
 }
 
-async function runPool(items, limit, worker) {
-  let cursor = 0;
-  const lanes = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (cursor < items.length) {
-      const item = items[cursor++];
-      await worker(item);
-    }
-  });
-  await Promise.all(lanes);
+// ── 腾讯行情批量接口：几乎不限流，单次可查 60~80 只 ──
+// 按 A 股代码段直接判交易所，避免东财个别标的 f13 错标（如 001289 曾返回 f13=1）
+function toQtCode(f12, f13) {
+  const code = String(f12 || '');
+  if (/^(6|900)/.test(code)) return 'sh' + code;
+  if (/^[023]/.test(code)) return 'sz' + code;
+  if (/^[489]/.test(code)) return 'bj' + code;
+  return (f13 === 1 ? 'sh' : f13 === 0 ? 'sz' : 'bj') + code;
+}
+
+async function fetchTencentChunk(codes) {
+  const url = `https://qt.gtimg.cn/q=${codes.join(',')}`;
+  const res = await fetchWithTimeout(url);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const buf = await res.arrayBuffer();
+  let text;
+  try {
+    text = new TextDecoder('gbk').decode(buf);
+  } catch {
+    text = new TextDecoder('utf-8').decode(buf);
+  }
+  const map = {};
+  for (const line of text.split(';')) {
+    const m = line.match(/v_([^=\s]+)="([^"]*)"/);
+    if (!m || !m[2]) continue;
+    map[m[1]] = m[2].split('~');
+  }
+  return map;
+}
+
+async function fetchTencentBatch(codes) {
+  const unique = [...new Set(codes)];
+  const chunks = [];
+  for (let i = 0; i < unique.length; i += QT_BATCH_SIZE) {
+    chunks.push(unique.slice(i, i + QT_BATCH_SIZE));
+  }
+  const results = await Promise.all(chunks.map(fetchTencentChunk));
+  return Object.assign({}, ...results);
 }
 
 // ── 交易时段 ──
@@ -90,21 +155,20 @@ function lastSessionEnd(now = Date.now()) {
 }
 
 // ── 本地缓存 ──
-// popup 一关 JS 状态就没了，每次打开都要重新打 40+ 个东财请求。
 // 交易时段内 1 分钟；非交易时段行情压根不动，缓存只要取自上一次收盘
 // 之后就一直算新鲜，不用再拉。点刷新按钮永远强制拉新。
 const CACHE_KEY = 'a-sector-cache-v1';
 const CACHE_TTL = 60 * 1000;
 
-function cacheFresh(ts, now = Date.now()) {
-  if (now - ts <= CACHE_TTL) return true;
+function cacheFresh(ts, now = Date.now(), ttl = CACHE_TTL) {
+  if (now - ts <= ttl) return true;
   return !isTradingNow(now) && ts >= lastSessionEnd(now);
 }
 
 let lastFetchTs = 0;
 
 function saveCache() {
-  if (!lastFetchTs || !rawData.length) return;  // 板块数据没到手就不写，免得缓存到空列表
+  if (!lastFetchTs || !rawData.length) return;
   try {
     localStorage.setItem(CACHE_KEY, JSON.stringify({
       ts: lastFetchTs, rawData, indices: indicesMap,
@@ -126,16 +190,16 @@ function loadCache() {
   }
 }
 
-// ── 全球指数 ──
+// ── 全球指数（全走腾讯，1 个请求，0 东财消耗） ──
 const INDICES = [
-  { secid: '1.000001',   name: '上证' },
-  { secid: '1.000016',   name: '上证50' },
-  { secid: '0.399006',   name: '创业板' },
-  { secid: '1.000688',   name: '科创50' },
-  { secid: '124.HSTECH', name: '恒生科技' },
-  { secid: '100.NDX',    name: '纳指' },
-  { secid: '100.N225',   name: '日经' },
-  { secid: '100.KS11',   name: '韩国' },
+  { code: '000001', qt: 'sh000001',   name: '上证' },
+  { code: '000016', qt: 'sh000016',   name: '上证50' },
+  { code: '399006', qt: 'sz399006',   name: '创业板' },
+  { code: '000688', qt: 'sh000688',   name: '科创50' },
+  { code: 'HSTECH', qt: 'r_hkHSTECH', name: '恒生科技' },
+  { code: 'NDX',    qt: 'usIXIC',     name: '纳指' },
+  { code: 'N225',   qt: 'gzN225',     name: '日经', short: true },
+  { code: 'KS11',   qt: 'gzKS11',     name: '韩国', short: true },
 ];
 
 let indicesMap = {};
@@ -143,8 +207,7 @@ let indicesMap = {};
 function renderIndices() {
   const bar = document.getElementById('indices-bar');
   bar.innerHTML = INDICES.map(idx => {
-    const code = idx.secid.split('.')[1];
-    const item = indicesMap[code];
+    const item = indicesMap[idx.code];
     const chg = item?.chg;
     const price = item?.price;
     const cls = (chg == null || isNaN(chg)) ? 'flat' : chg > 0 ? 'up' : chg < 0 ? 'down' : 'flat';
@@ -156,18 +219,26 @@ function renderIndices() {
 
 async function fetchIndices() {
   try {
-    const secids = INDICES.map(i => i.secid).join(',');
-    const json = await fetchJson(`https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&fields=f12,f2,f3&secids=${secids}&_=${Date.now()}`);
+    const raw = await fetchTencentBatch(INDICES.map(i => i.qt));
     const map = {};
-    (json?.data?.diff || []).forEach(d => { map[d.f12] = { price: Number(d.f2), chg: Number(d.f3) }; });
-    indicesMap = map;
-    renderIndices();
-    saveCache();
+    INDICES.forEach(idx => {
+      const p = raw[idx.qt];
+      if (!p) return;
+      const price = Number(p[3]);
+      const chg = Number(idx.short ? p[5] : p[32]);
+      if (isFinite(price) && isFinite(chg)) map[idx.code] = { price, chg };
+    });
+    if (Object.keys(map).length) {
+      indicesMap = map;
+      renderIndices();
+      saveCache();
+    }
   } catch {
-    document.getElementById('indices-bar').innerHTML = '';
+    if (!Object.keys(indicesMap).length) document.getElementById('indices-bar').innerHTML = '';
   }
 }
 
+// ── 板块清单 ──
 const CUSTOM_SECTORS = {
   BK0732: '黄金',
   BK1287: '工业金属',
@@ -197,9 +268,103 @@ const CUSTOM_SECTORS = {
   BK0464: '石油石化',
 };
 
-const SECIDS = Object.keys(CUSTOM_SECTORS).map(k => '90.' + k).join(',');
-const API_URL = `https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&fields=f12,f14,f3,f4,f6,f62,f8,f20&secids=${SECIDS}`;
+const ALL_BKS = Object.keys(CUSTOM_SECTORS);
+const SECIDS = ALL_BKS.map(k => '90.' + k).join(',');
+const SECTOR_FLOW_URL = `https://push2delay.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&fields=f12,f14,f3,f4,f6,f62,f8,f20&secids=${SECIDS}`;
 
+// ── 成分股名单长缓存（解耦「名单」与「实时行情」） ──
+// 板块前 10 大市值成分股名单变动极慢，持久化保存 7 天；实时行情全部走腾讯批量接口。
+const ROSTER_KEY = 'a-sector-roster-v1';
+const ROSTER_TTL = 7 * 86400 * 1000;
+const ROSTER_SYNC_LIMIT = 3; // 每次打开最多静默增量刷新 3 个过期板块，遇失败即熔断
+
+const rosterMap = {}; // bk -> { items: [[f12, f13, f14], ...], ts }
+
+function initRoster() {
+  if (typeof DEFAULT_ROSTER !== 'undefined') {
+    const baseTs = typeof DEFAULT_ROSTER_TS === 'number' ? DEFAULT_ROSTER_TS : 0;
+    for (const [bk, items] of Object.entries(DEFAULT_ROSTER)) {
+      if (Array.isArray(items) && items.length) rosterMap[bk] = { items, ts: baseTs };
+    }
+  }
+  try {
+    const saved = JSON.parse(localStorage.getItem(ROSTER_KEY) || 'null');
+    if (saved && typeof saved === 'object') {
+      for (const [bk, entry] of Object.entries(saved)) {
+        if (Array.isArray(entry?.items) && entry.items.length) {
+          // 本地记录更新于内置名单才覆盖
+          if (!rosterMap[bk] || (entry.ts || 0) >= rosterMap[bk].ts) {
+            rosterMap[bk] = { items: entry.items, ts: entry.ts || 0 };
+          }
+        }
+      }
+    }
+  } catch {}
+}
+
+function saveRoster() {
+  try { localStorage.setItem(ROSTER_KEY, JSON.stringify(rosterMap)); } catch {}
+}
+
+async function fetchRosterOne(bk) {
+  const url = `https://push2delay.eastmoney.com/api/qt/clist/get?pn=1&pz=10&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f20&fs=b:${bk}+f:!50&fields=f2,f3,f12,f13,f14,f20&_=${Date.now()}`;
+  const json = await fetchEmJson(url);
+  const diff = json?.data?.diff || [];
+  if (!diff.length) throw new Error('empty roster');
+  rosterMap[bk] = {
+    items: diff.map(s => [String(s.f12), Number(s.f13), String(s.f14 || '')]),
+    ts: Date.now(),
+  };
+  saveRoster();
+  return diff;
+}
+
+let rosterSyncing = false;
+
+// 低频增量同步缺失或超过 7 天的成分股名单：串行 + 间隔 + 首次失败即熔断
+async function syncStaleRostersInBackground() {
+  if (rosterSyncing) return;
+  const now = Date.now();
+  const missing = ALL_BKS.filter(bk => !rosterMap[bk]?.items?.length);
+  const stale = ALL_BKS
+    .filter(bk => rosterMap[bk]?.items?.length && now - (rosterMap[bk].ts || 0) > ROSTER_TTL)
+    .sort((a, b) => (rosterMap[a].ts || 0) - (rosterMap[b].ts || 0))
+    .slice(0, ROSTER_SYNC_LIMIT);
+  const queue = [...missing, ...stale];
+  if (!queue.length) return;
+
+  rosterSyncing = true;
+  let updatedAny = false;
+  try {
+    for (const bk of queue) {
+      try {
+        const diff = await fetchRosterOne(bk);
+        // 缺失板块首次补齐时直接回填行情并刷新视图
+        if (missing.includes(bk)) {
+          stockCache[bk] = diff;
+          weightedChgMap[bk] = calcWeightedChg(diff);
+          paintRowChg(bk);
+          if (expandedSet.has(bk)) renderStockPanel(bk, diff);
+          updatedAny = true;
+        }
+      } catch {
+        // 东财一拒连立刻熔断，保护剩余额度，下次再接着补
+        break;
+      }
+      await new Promise(r => setTimeout(r, 600));
+    }
+    if (updatedAny) {
+      render();
+      saveCache();
+    }
+  } finally {
+    rosterSyncing = false;
+  }
+}
+
+initRoster();
+
+// ── 状态与加权涨幅 ──
 let sortCol = 'f3';
 let sortDir = 'desc';
 let rawData = [];
@@ -229,16 +394,72 @@ function chgOf(d) {
   return w == null ? Number(d.f3) : w;
 }
 
-// ── 走势图 ──
+// 通过腾讯接口批量拉取所有板块成分股实时行情并计算加权涨幅（~4 个并发请求）
+async function fetchAllWeightedFromTencent(bks) {
+  const codes = [];
+  bks.forEach(bk => {
+    const items = rosterMap[bk]?.items || [];
+    items.forEach(([f12, f13]) => codes.push(toQtCode(f12, f13)));
+  });
+  if (!codes.length) return 0;
+
+  const qtMap = await fetchTencentBatch(codes);
+  let ready = 0;
+  bks.forEach(bk => {
+    const items = rosterMap[bk]?.items;
+    if (!items?.length) return;
+    const stocks = items.map(([f12, f13, f14]) => {
+      const p = qtMap[toQtCode(f12, f13)];
+      if (!p) return { f12, f13, f14, f2: undefined, f3: NaN, f20: 0 };
+      const rawPrice = Number(p[3]);
+      const prevClose = Number(p[4]);
+      const price = rawPrice > 0 ? rawPrice : (prevClose > 0 ? prevClose : undefined);
+      const chg = p[32] !== '' && p[32] != null ? Number(p[32]) : NaN;
+      // 腾讯 p[45] 为总市值（亿元），统一换算成元与东财口径一致
+      const mv = Number(p[45]) > 0 ? Number(p[45]) * 1e8 : 0;
+      return { f12, f13, f14: p[1] || f14, f2: price, f3: chg, f20: mv };
+    });
+    // 按最新总市值降序展示，保持与原 fid=f20 顺序一致
+    stocks.sort((a, b) => (b.f20 || 0) - (a.f20 || 0));
+    stockCache[bk] = stocks;
+    weightedChgMap[bk] = calcWeightedChg(stocks);
+    if (weightedChgMap[bk] != null) ready++;
+  });
+  return ready;
+}
+
+// ── 走势图（带 localStorage 持久缓存，减少重复打 push2his） ──
 const CHART_RANGES = [
   { label: '1月',  type: 'hist', days: 35 },
   { label: '3月',  type: 'hist', days: 95 },
   { label: '半年', type: 'hist', days: 185 },
   { label: '1年',  type: 'hist', days: 370 },
 ];
+const CHART_CACHE_KEY = 'a-sector-chart-cache-v1';
+const CHART_CACHE_TTL = 10 * 60 * 1000;
+const CHART_CACHE_MAX = 24;
+
 const chartCache = {};
 const chartExpandedSet = new Set();
 const chartRangeMap = {}; // bk -> range label
+
+function loadChartStore() {
+  try {
+    const store = JSON.parse(localStorage.getItem(CHART_CACHE_KEY) || '{}');
+    return store && typeof store === 'object' ? store : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveChartStore(store) {
+  try {
+    const entries = Object.entries(store)
+      .sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0))
+      .slice(0, CHART_CACHE_MAX);
+    localStorage.setItem(CHART_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {}
+}
 
 function begDate(daysBack) {
   const d = new Date();
@@ -249,13 +470,25 @@ function begDate(daysBack) {
 async function fetchKline(bk, range) {
   const key = `${bk}_${range.label}`;
   if (chartCache[key]) return chartCache[key];
+
+  const store = loadChartStore();
+  const saved = store[key];
+  if (saved?.data?.length && cacheFresh(saved.ts, Date.now(), CHART_CACHE_TTL)) {
+    chartCache[key] = saved.data;
+    return saved.data;
+  }
+
   const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=90.${bk}&fields1=f1&fields2=f51,f53&klt=101&fqt=1&beg=${begDate(range.days)}&end=20500101`;
-  const json = await fetchJson(url);
+  const json = await fetchEmJson(url);
   const data = (json?.data?.klines || []).map(k => {
     const [date, close] = k.split(',');
     return { date, close: parseFloat(close) };
   });
   chartCache[key] = data;
+  if (data.length) {
+    store[key] = { ts: Date.now(), data };
+    saveChartStore(store);
+  }
   return data;
 }
 
@@ -280,7 +513,7 @@ function renderChartSvg(bk, data, container) {
   const gid = `cg_${bk}`;
   const pts = pcts.map((p, i) => `${cx(i).toFixed(1)},${cy(p).toFixed(1)}`);
   const line = `M ${pts.join(' L ')}`;
-  const area = `M ${cx(0).toFixed(1)},${cy(0).toFixed(1)} L ${pts.join(' L ')} L ${cx(data.length-1).toFixed(1)},${cy(0).toFixed(1)} Z`;
+  const area = `M ${cx(0).toFixed(1)},${cy(0).toFixed(1)} L ${pts.join(' L ')} L ${cx(data.length - 1).toFixed(1)},${cy(0).toFixed(1)} Z`;
 
   // 计算合适的网格步长
   const range = hi - lo;
@@ -295,19 +528,19 @@ function renderChartSvg(bk, data, container) {
     const y = cy(p).toFixed(1);
     const isZero = Math.abs(p) < 1e-6;
     const label = (p > 0 ? '+' : '') + p.toFixed(p % 1 === 0 ? 0 : 1) + '%';
-    return `<line x1="${pl}" y1="${y}" x2="${W-pr}" y2="${y}" stroke="${isZero ? '#2e3650' : '#1c2030'}" stroke-width="1" ${isZero ? 'stroke-dasharray="4,3"' : ''}/>
-<text x="${pl-5}" y="${(parseFloat(y)+3.5).toFixed(1)}" text-anchor="end" fill="${isZero ? '#888' : '#666'}" font-size="11" font-family="monospace">${label}</text>`;
+    return `<line x1="${pl}" y1="${y}" x2="${W - pr}" y2="${y}" stroke="${isZero ? '#2e3650' : '#1c2030'}" stroke-width="1" ${isZero ? 'stroke-dasharray="4,3"' : ''}/>
+<text x="${pl - 5}" y="${(parseFloat(y) + 3.5).toFixed(1)}" text-anchor="end" fill="${isZero ? '#888' : '#666'}" font-size="11" font-family="monospace">${label}</text>`;
   }).join('');
 
   // 垂直网格线 + 日期标签
   const n = data.length;
-  const vIdxs = n <= 2 ? [0, n-1] : [0, Math.floor(n/4), Math.floor(n/2), Math.floor(n*3/4), n-1];
+  const vIdxs = n <= 2 ? [0, n - 1] : [0, Math.floor(n / 4), Math.floor(n / 2), Math.floor(n * 3 / 4), n - 1];
   const vGrids = vIdxs.map((i, idx) => {
     const x = cx(i).toFixed(1);
-    const anchor = idx === 0 ? 'start' : idx === vIdxs.length-1 ? 'end' : 'middle';
+    const anchor = idx === 0 ? 'start' : idx === vIdxs.length - 1 ? 'end' : 'middle';
     const dateStr = data[i].date.slice(5);
-    return `<line x1="${x}" y1="${pt}" x2="${x}" y2="${pt+ph}" stroke="#1c2030" stroke-width="1"/>
-<text x="${x}" y="${H-4}" text-anchor="${anchor}" fill="#666" font-size="11" font-family="monospace">${dateStr}</text>`;
+    return `<line x1="${x}" y1="${pt}" x2="${x}" y2="${pt + ph}" stroke="#1c2030" stroke-width="1"/>
+<text x="${x}" y="${H - 4}" text-anchor="${anchor}" fill="#666" font-size="11" font-family="monospace">${dateStr}</text>`;
   }).join('');
 
   container.innerHTML = `<svg width="100%" height="${H}" viewBox="0 0 ${W} ${H}" style="display:block;cursor:crosshair">
@@ -319,8 +552,8 @@ function renderChartSvg(bk, data, container) {
     <path d="${area}" fill="url(#${gid})"/>
     <path d="${line}" fill="none" stroke="${color}" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
     <g class="ch" style="display:none">
-      <line class="ch-v" x1="0" y1="${pt}" x2="0" y2="${pt+ph}" stroke="#aaa" stroke-width="1" stroke-dasharray="3,2"/>
-      <line class="ch-h" x1="${pl}" y1="0" x2="${W-pr}" y2="0" stroke="#aaa" stroke-width="1" stroke-dasharray="3,2"/>
+      <line class="ch-v" x1="0" y1="${pt}" x2="0" y2="${pt + ph}" stroke="#aaa" stroke-width="1" stroke-dasharray="3,2"/>
+      <line class="ch-h" x1="${pl}" y1="0" x2="${W - pr}" y2="0" stroke="#aaa" stroke-width="1" stroke-dasharray="3,2"/>
       <circle class="ch-dot" r="3.5" fill="${color}" stroke="#0a0d14" stroke-width="1.5"/>
     </g>
     <g class="ch-tip" style="display:none">
@@ -374,7 +607,7 @@ function renderChartSvg(bk, data, container) {
 
 function updateChgEl(chgEl, data) {
   if (data.length < 2) { chgEl.textContent = ''; return; }
-  const pct = (data[data.length-1].close - data[0].close) / data[0].close * 100;
+  const pct = (data[data.length - 1].close - data[0].close) / data[0].close * 100;
   chgEl.className = `chart-period-chg ${pct > 0 ? 'up' : pct < 0 ? 'down' : 'flat'}`;
   chgEl.textContent = (pct > 0 ? '+' : '') + pct.toFixed(2) + '%';
 }
@@ -391,6 +624,8 @@ async function loadChart(bk, range, svgWrap, chgEl) {
 }
 
 function bindChartPanel(bk, panel) {
+  if (panel.dataset.bound) return;
+  panel.dataset.bound = '1';
   panel.querySelectorAll('.crb').forEach(rb => {
     rb.addEventListener('click', async () => {
       panel.querySelectorAll('.crb').forEach(b => b.classList.remove('active'));
@@ -421,6 +656,7 @@ async function toggleChart(bk, btn) {
   await loadChart(bk, range, panel.querySelector('.chart-svg-wrap'), panel.querySelector('.chart-period-chg'));
 }
 
+// ── 格式化 ──
 function fmt(val, digits = 2) {
   if (val === undefined || val === null || val === '-') return '—';
   return Number(val).toFixed(digits);
@@ -444,15 +680,6 @@ function fmtFlow(val) {
   return sign + abs.toFixed(0);
 }
 
-async function fetchStocks(bk, force = false) {
-  if (!force && stockCache[bk]) return stockCache[bk];
-  const url = `https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=10&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f20&fs=b:${bk}+f:!50&fields=f2,f3,f12,f13,f14,f20&_=${Date.now()}`;
-  const json = await fetchJson(url);
-  const stocks = json?.data?.diff || [];
-  stockCache[bk] = stocks;
-  return stocks;
-}
-
 function renderStockPanel(bk, stocks) {
   const panel = document.getElementById(`stocks-${bk}`);
   if (!panel) return;
@@ -467,13 +694,13 @@ function renderStockPanel(bk, stocks) {
     const isUp = chg > 0;
     const cls = isNaN(chg) || chg === 0 ? 'flat' : isUp ? 'up' : 'down';
     const chgText = isNaN(chg) ? '—' : (isUp ? '+' : '') + chg.toFixed(2) + '%';
-    const price = s.f2 !== undefined ? Number(s.f2).toFixed(2) : '—';
+    const price = s.f2 !== undefined && isFinite(Number(s.f2)) ? Number(s.f2).toFixed(2) : '—';
     const code = s.f12 || '';
     let exchange, exCls;
-    if (s.f13 === 1) {
+    if (/^(6|900)/.test(code)) {
       exchange = code.startsWith('688') ? '科创' : '沪';
       exCls = code.startsWith('688') ? 'ex-star' : 'ex-sh';
-    } else if (s.f13 === 0) {
+    } else if (/^[023]/.test(code)) {
       exchange = code.startsWith('30') ? '创业' : '深';
       exCls = code.startsWith('30') ? 'ex-cy' : 'ex-sz';
     } else {
@@ -509,8 +736,16 @@ async function toggleStocks(bk, btn) {
   if (!stockCache[bk]) {
     panel.innerHTML = '<div class="stock-empty">加载中…</div>';
     try {
-      const stocks = await fetchStocks(bk);
-      renderStockPanel(bk, stocks);
+      if (!rosterMap[bk]?.items?.length) {
+        const diff = await fetchRosterOne(bk);
+        stockCache[bk] = diff;
+        weightedChgMap[bk] = calcWeightedChg(diff);
+        paintRowChg(bk);
+      } else {
+        await fetchAllWeightedFromTencent([bk]);
+        paintRowChg(bk);
+      }
+      renderStockPanel(bk, stockCache[bk] || []);
     } catch {
       panel.innerHTML = '<div class="stock-empty error">加载失败</div>';
     }
@@ -527,7 +762,6 @@ function fmtClock(ts) {
   return new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
-// 加权值到齐一个就地更新一行，避免整表重排导致行乱跳；全部到齐后再统一排序
 function paintRowChg(bk) {
   const wrap = document.querySelector(`.row-wrap[data-bk="${bk}"]`);
   if (!wrap) return;
@@ -539,23 +773,15 @@ function paintRowChg(bk) {
   cell.innerHTML = `<span class="chg-text">${txt}</span>`;
 }
 
-async function fetchWeighted(bks) {
-  let done = 0, failed = 0;
-  await runPool(bks, CONCURRENCY, async bk => {
-    try {
-      weightedChgMap[bk] = calcWeightedChg(await fetchStocks(bk, true));
-      if (expandedSet.has(bk)) renderStockPanel(bk, stockCache[bk]);
-    } catch {
-      weightedChgMap[bk] = null;
-      failed++;
-    }
-    paintRowChg(bk);
-    setStatus(`加权中 ${++done}/${bks.length}`);
-  });
-  return failed;
-}
-
+// ── 主刷新流程：腾讯批量拉全部成分股行情 + 东财仅 1 个资金流请求（并行 + 容错降级） ──
 let refreshing = false;
+
+function buildFallbackRows() {
+  const prevByBk = Object.fromEntries(rawData.map(d => [d.f12, d]));
+  return ALL_BKS.map(bk => prevByBk[bk] || {
+    f12: bk, f14: CUSTOM_SECTORS[bk], f3: null, f6: null, f62: null,
+  });
+}
 
 async function fetchData() {
   if (refreshing) return;
@@ -564,19 +790,37 @@ async function fetchData() {
   btn.disabled = true;
   const list = document.getElementById('list');
   if (!rawData.length) list.innerHTML = '<div class="loading">加载中…</div>';
+  setStatus('刷新中…');
+
   try {
-    const json = await fetchJson(API_URL + '&_=' + Date.now());
-    const all = json?.data?.diff || [];
-    rawData = all.map(d => ({ ...d, f14: CUSTOM_SECTORS[d.f12] || d.f14 }));
-    // 板块列表先出来，加权值随后逐个回填
-    rawData.forEach(d => { delete weightedChgMap[d.f12]; });
-    render();
-    const failed = await fetchWeighted(rawData.map(d => d.f12));
+    const [qtRes, emRes] = await Promise.allSettled([
+      fetchAllWeightedFromTencent(ALL_BKS),
+      fetchEmJson(SECTOR_FLOW_URL + '&_=' + Date.now()),
+    ]);
+
+    const qtOk = qtRes.status === 'fulfilled' && qtRes.value > 0;
+    const emDiff = emRes.status === 'fulfilled' ? (emRes.value?.data?.diff || []) : [];
+    const emOk = emDiff.length > 0;
+
+    if (!qtOk && !emOk) {
+      throw new Error('both sources failed');
+    }
+
+    if (emOk) {
+      rawData = emDiff.map(d => ({ ...d, f14: CUSTOM_SECTORS[d.f12] || d.f14 }));
+    } else {
+      rawData = buildFallbackRows();
+    }
+
     render();
     lastFetchTs = Date.now();
-    setStatus(fmtClock(lastFetchTs) + (failed ? ` (${failed}个失败)` : ''));
+    const note = !emOk ? ' (资金流暂缺)' : !qtOk ? ' (等权回退)' : '';
+    setStatus(fmtClock(lastFetchTs) + note);
     saveCache();
-  } catch (e) {
+
+    // 不阻塞主界面，后台低频增量同步缺失/过期的成分股名单
+    syncStaleRostersInBackground();
+  } catch {
     if (!rawData.length) list.innerHTML = '<div class="loading error">加载失败，请检查网络</div>';
     setStatus('加载失败');
   } finally {
@@ -606,16 +850,14 @@ function render() {
 
   data.forEach((d, i) => {
     const bk = d.f12;
-    const pending = !(bk in weightedChgMap);
-    const chg = weightedChgMap[bk];
+    const hasWeighted = bk in weightedChgMap && weightedChgMap[bk] != null;
+    const chg = hasWeighted ? weightedChgMap[bk] : (d.f3 != null ? Number(d.f3) : null);
     const isUp = chg > 0;
     const isFlat = chg === 0 || chg == null || isNaN(chg);
     const cls = isFlat ? 'flat' : isUp ? 'up' : 'down';
-    const chgText = pending ? '…'
-      : (chg == null || isNaN(chg)) ? '—'
-      : (isUp ? '+' : '') + fmt(chg) + '%';
+    const chgText = (chg == null || isNaN(chg)) ? '—' : (isUp ? '+' : '') + fmt(chg) + '%';
     const flow = Number(d.f62);
-    const flowCls = isNaN(flow) ? '' : flow > 0 ? 'flow-up' : 'flow-down';
+    const flowCls = !d.f62 || d.f62 === '-' || isNaN(flow) ? '' : flow > 0 ? 'flow-up' : 'flow-down';
     const isExpanded = expandedSet.has(bk);
 
     const wrap = document.createElement('div');
@@ -633,7 +875,7 @@ function render() {
       </div>
       <div class="chart-panel" id="chart-${bk}" style="display:${chartExpandedSet.has(bk) ? 'block' : 'none'}">
         <div class="chart-range-bar">
-          ${CHART_RANGES.map(r => `<button class="crb${(chartRangeMap[bk]||CHART_RANGES[0].label)===r.label?' active':''}" data-range="${r.label}">${r.label}</button>`).join('')}
+          ${CHART_RANGES.map(r => `<button class="crb${(chartRangeMap[bk] || CHART_RANGES[0].label) === r.label ? ' active' : ''}" data-range="${r.label}">${r.label}</button>`).join('')}
           <span class="chart-period-chg flat"></span>
         </div>
         <div class="chart-svg-wrap"></div>
@@ -643,7 +885,6 @@ function render() {
 
     list.appendChild(wrap);
 
-    // 如果之前已展开，恢复内容
     if (isExpanded && stockCache[bk]) {
       renderStockPanel(bk, stockCache[bk]);
     }
@@ -686,7 +927,6 @@ function render() {
 
 document.getElementById('refresh-btn').addEventListener('click', () => { refreshAll(); });
 
-
 document.querySelectorAll('.sortable').forEach(th => {
   th.addEventListener('click', () => {
     const col = th.dataset.col;
@@ -709,7 +949,7 @@ function refreshAll() {
   fetchData();
 }
 
-// 缓存新鲜就直接渲染，不打那 40+ 个板块请求；过期或没缓存才拉数据
+// 缓存新鲜就直接渲染；过期或没缓存才拉数据
 const cached = loadCache();
 if (cached) {
   indicesMap = cached.indices || {};
@@ -720,8 +960,8 @@ if (cached) {
   renderIndices();
   render();
   setStatus(fmtClock(cached.ts) + (isTradingNow() ? ' (缓存)' : ' (休市)'));
-  // 补齐缓存里缺少的指数。A 股休市时也单独刷新仍在变动的境外指数。
-  const missingIndex = INDICES.some(idx => !indicesMap[idx.secid.split('.')[1]]);
+  // 补齐缓存里缺少的指数；A 股休市时也单独刷新仍在变动的境外指数（全走腾讯，不碰东财）
+  const missingIndex = INDICES.some(idx => !indicesMap[idx.code]);
   if (missingIndex || (!isTradingNow() && Date.now() - cached.ts > CACHE_TTL)) fetchIndices();
 } else {
   refreshAll();

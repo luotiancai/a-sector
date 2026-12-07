@@ -8,6 +8,7 @@
     "default_title": "A股行业板块"
   },
   "host_permissions": [
+    "https://qt.gtimg.cn/*",
     "https://push2.eastmoney.com/*",
     "https://push2his.eastmoney.com/*",
     "https://fundsuggest.eastmoney.com/*",

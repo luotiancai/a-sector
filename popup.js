@@ -1,14 +1,19 @@
-// ── 请求工具：行情走腾讯批量接口，东财仅保留板块资金流/K线与低频名单同步 ──
+// ── 请求工具：实时行情与走势图均走腾讯，东财仅保留板块资金流与低频名单同步 ──
 const QT_BATCH_SIZE = 70;
 const FETCH_TIMEOUT = 6000;
 
-// 东财 push2 经常整段拒连（空响应，不是 4xx/5xx），轮换多节点并持久化最近可用节点，
+// 东财 push2 / push2his 经常整段拒连（空响应，不是 4xx/5xx），轮换多节点并持久化最近可用节点，
 // 避免每次重新打开 popup 又先去撞挂掉的节点。
 const EM_PUSH_HOSTS = [
   'push2delay.eastmoney.com',
   '82.push2.eastmoney.com',
   '48.push2.eastmoney.com',
   'push2.eastmoney.com',
+];
+const EM_HIS_HOSTS = [
+  '82.push2his.eastmoney.com',
+  '48.push2his.eastmoney.com',
+  'push2his.eastmoney.com',
 ];
 const EM_HOST_KEY = 'a-sector-em-host-v1';
 const EM_HOST_TTL = 30 * 60 * 1000;
@@ -30,11 +35,16 @@ let preferredPushHost = loadPreferredHost();
 
 function hostCandidates(url) {
   const host = new URL(url).host;
-  if (!EM_PUSH_HOSTS.includes(host)) return [url];
-  const ordered = preferredPushHost
-    ? [preferredPushHost, ...EM_PUSH_HOSTS.filter(h => h !== preferredPushHost)]
-    : EM_PUSH_HOSTS;
-  return ordered.map(h => url.replace(host, h));
+  if (EM_PUSH_HOSTS.includes(host)) {
+    const ordered = preferredPushHost
+      ? [preferredPushHost, ...EM_PUSH_HOSTS.filter(h => h !== preferredPushHost)]
+      : EM_PUSH_HOSTS;
+    return ordered.map(h => url.replace(host, h));
+  }
+  if (EM_HIS_HOSTS.includes(host)) {
+    return EM_HIS_HOSTS.map(h => url.replace(host, h));
+  }
+  return [url];
 }
 
 async function fetchWithTimeout(url, timeout = FETCH_TIMEOUT) {
@@ -428,20 +438,23 @@ async function fetchAllWeightedFromTencent(bks) {
   return ready;
 }
 
-// ── 走势图（带 localStorage 持久缓存，减少重复打 push2his） ──
+// ── 走势图：优先用腾讯前 10 龙头前复权日线按动态市值加权合成（0 东财限流，与列表加权口径一致） ──
+// 一次拉取近 1 年（~260 交易日）并持久化缓存，切换 1月/3月/半年/1年 全本地切片，0 请求瞬切。
 const CHART_RANGES = [
   { label: '1月',  type: 'hist', days: 35 },
   { label: '3月',  type: 'hist', days: 95 },
   { label: '半年', type: 'hist', days: 185 },
   { label: '1年',  type: 'hist', days: 370 },
 ];
-const CHART_CACHE_KEY = 'a-sector-chart-cache-v1';
+const CHART_CACHE_KEY = 'a-sector-chart-cache-v2';
 const CHART_CACHE_TTL = 10 * 60 * 1000;
-const CHART_CACHE_MAX = 24;
+const CHART_CACHE_MAX = 26;
+const QT_KLINE_DAYS = 265;
 
-const chartCache = {};
+const chartCache = {};       // bk -> full year [{ date, close }, ...]
+const stockKlineCache = {};  // qtCode -> { map: Map<date, close>, latestClose }
 const chartExpandedSet = new Set();
-const chartRangeMap = {}; // bk -> range label
+const chartRangeMap = {};    // bk -> range label
 
 function loadChartStore() {
   try {
@@ -461,35 +474,130 @@ function saveChartStore(store) {
   } catch {}
 }
 
-function begDate(daysBack) {
-  const d = new Date();
-  d.setDate(d.getDate() - daysBack);
-  return d.toISOString().slice(0, 10).replace(/-/g, '');
+function begIsoDate(daysBack) {
+  const d = new Date(Date.now() + BJ_OFFSET);
+  d.setUTCDate(d.getUTCDate() - daysBack);
+  return d.toISOString().slice(0, 10);
 }
 
-async function fetchKline(bk, range) {
-  const key = `${bk}_${range.label}`;
-  if (chartCache[key]) return chartCache[key];
+function sliceChartByRange(fullData, range) {
+  if (!fullData?.length) return [];
+  const cutoff = begIsoDate(range.days);
+  const sliced = fullData.filter(d => d.date >= cutoff);
+  return sliced.length >= 2 ? sliced : fullData;
+}
 
-  const store = loadChartStore();
-  const saved = store[key];
-  if (saved?.data?.length && cacheFresh(saved.ts, Date.now(), CHART_CACHE_TTL)) {
-    chartCache[key] = saved.data;
-    return saved.data;
+async function fetchTencentStockKline(qtCode) {
+  if (stockKlineCache[qtCode]) return stockKlineCache[qtCode];
+  const url = `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${qtCode},day,,,${QT_KLINE_DAYS},qfq`;
+  const res = await fetchWithTimeout(url);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const json = await res.json();
+  const node = json?.data?.[qtCode];
+  const rows = node?.qfqday || node?.day || [];
+  const map = new Map();
+  let latestClose = 0;
+  for (const row of rows) {
+    const date = row?.[0];
+    const close = parseFloat(row?.[2]);
+    if (date && isFinite(close) && close > 0) {
+      map.set(date, close);
+      latestClose = close;
+    }
   }
+  const entry = { map, latestClose };
+  if (map.size) stockKlineCache[qtCode] = entry;
+  return entry;
+}
 
-  const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=90.${bk}&fields1=f1&fields2=f51,f53&klt=101&fqt=1&beg=${begDate(range.days)}&end=20500101`;
+// 链式动态市值加权指数合成：
+// 设近一年总股本近似稳定，第 t-1 日市值正比于前复权价，故 w_i(t-1) = mv_now * (close_i[t-1] / latestClose_i)。
+// 仅用同时在 t 与 t-1 日有收盘价的成分股算当日加权涨跌幅并累乘，次新股上市/个股停牌均平滑无跳变。
+async function fetchSectorKlineFromTencent(bk) {
+  const items = rosterMap[bk]?.items;
+  if (!items?.length) return [];
+
+  const mvByCode = {};
+  (stockCache[bk] || []).forEach(s => {
+    if (s.f12 && Number(s.f20) > 0) mvByCode[s.f12] = Number(s.f20);
+  });
+
+  const settled = await Promise.allSettled(
+    items.map(async ([f12, f13]) => {
+      const qtCode = toQtCode(f12, f13);
+      const kl = await fetchTencentStockKline(qtCode);
+      return { map: kl.map, latestClose: kl.latestClose, mv: mvByCode[f12] || 0 };
+    })
+  );
+
+  const series = settled
+    .filter(r => r.status === 'fulfilled' && r.value.map.size >= 2)
+    .map(r => r.value);
+  if (!series.length) return [];
+
+  const hasMv = series.some(s => s.mv > 0);
+  const dateSet = new Set();
+  series.forEach(s => { for (const d of s.map.keys()) dateSet.add(d); });
+  const dates = [...dateSet].sort();
+  if (dates.length < 2) return [];
+
+  let idx = 100;
+  const result = [{ date: dates[0], close: idx }];
+  for (let i = 1; i < dates.length; i++) {
+    const prevD = dates[i - 1], curD = dates[i];
+    let num = 0, den = 0;
+    for (const s of series) {
+      const c0 = s.map.get(prevD), c1 = s.map.get(curD);
+      if (!c0 || !c1) continue;
+      const w = hasMv && s.mv > 0 && s.latestClose > 0 ? s.mv * (c0 / s.latestClose) : 1;
+      num += w * (c1 / c0 - 1);
+      den += w;
+    }
+    if (den > 0) idx *= (1 + num / den);
+    result.push({ date: curD, close: Number(idx.toFixed(4)) });
+  }
+  return result;
+}
+
+async function fetchSectorKlineFromEastmoney(bk) {
+  const beg = begIsoDate(375).replace(/-/g, '');
+  const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=90.${bk}&fields1=f1&fields2=f51,f53&klt=101&fqt=1&beg=${beg}&end=20500101`;
   const json = await fetchEmJson(url);
-  const data = (json?.data?.klines || []).map(k => {
+  return (json?.data?.klines || []).map(k => {
     const [date, close] = k.split(',');
     return { date, close: parseFloat(close) };
   });
-  chartCache[key] = data;
+}
+
+async function fetchFullKline(bk) {
+  if (chartCache[bk]) return chartCache[bk];
+
+  const store = loadChartStore();
+  const saved = store[bk];
+  if (saved?.data?.length && cacheFresh(saved.ts, Date.now(), CHART_CACHE_TTL)) {
+    chartCache[bk] = saved.data;
+    return saved.data;
+  }
+
+  let data = [];
+  try {
+    data = await fetchSectorKlineFromTencent(bk);
+  } catch {}
+  if (!data.length) {
+    data = await fetchSectorKlineFromEastmoney(bk);
+  }
+
   if (data.length) {
-    store[key] = { ts: Date.now(), data };
+    chartCache[bk] = data;
+    store[bk] = { ts: Date.now(), data };
     saveChartStore(store);
   }
   return data;
+}
+
+async function fetchKline(bk, range) {
+  const full = await fetchFullKline(bk);
+  return sliceChartByRange(full, range);
 }
 
 function renderChartSvg(bk, data, container) {
@@ -919,9 +1027,14 @@ function render() {
     const range = CHART_RANGES.find(r => r.label === rangeLabel) || CHART_RANGES[0];
     const svgWrap = panel.querySelector('.chart-svg-wrap');
     const chgEl = panel.querySelector('.chart-period-chg');
-    const cached = chartCache[`${bk}_${rangeLabel}`];
-    if (cached) { updateChgEl(chgEl, cached); renderChartSvg(bk, cached, svgWrap); }
-    else loadChart(bk, range, svgWrap, chgEl);
+    const cachedFull = chartCache[bk];
+    if (cachedFull) {
+      const sliced = sliceChartByRange(cachedFull, range);
+      updateChgEl(chgEl, sliced);
+      renderChartSvg(bk, sliced, svgWrap);
+    } else {
+      loadChart(bk, range, svgWrap, chgEl);
+    }
   });
 }
 

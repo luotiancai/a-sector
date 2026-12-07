@@ -9,6 +9,7 @@
   },
   "host_permissions": [
     "https://qt.gtimg.cn/*",
+    "https://web.ifzq.gtimg.cn/*",
     "https://push2.eastmoney.com/*",
     "https://push2his.eastmoney.com/*",
     "https://fundsuggest.eastmoney.com/*",

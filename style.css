@@ -286,6 +286,17 @@ body {
 .stock-panel::-webkit-scrollbar-track { background: transparent; }
 .stock-panel::-webkit-scrollbar-thumb { background: #2a2f40; border-radius: 2px; }
 
+.stock-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 14px 4px 32px;
+  font-size: 11px;
+  color: #666;
+  border-bottom: 1px solid #141824;
+  background: #0c1018;
+}
+
 .stock-row {
   display: flex;
   align-items: center;
@@ -312,6 +323,7 @@ body {
 .ex-star { background: #2a2a1a; color: #f0c040; }
 .ex-cy   { background: #2a1a3a; color: #c07aff; }
 .ex-bj   { background: #2a1a1a; color: #ff8a6a; }
+.ex-hk   { background: #143238; color: #38d9d9; }
 
 .stock-code {
   width: 56px;
@@ -326,6 +338,15 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.stock-weight {
+  width: 44px;
+  text-align: right;
+  font-family: 'DM Mono', monospace;
+  font-size: 11px;
+  color: #666;
+  flex-shrink: 0;
+  margin-right: 4px;
 }
 .stock-price {
   width: 58px;

@@ -1,4 +1,4 @@
-// ── 请求工具：实时行情与走势图均走腾讯，东财仅保留板块资金流与低频名单同步 ──
+// ── 请求工具：实时行情与走势图均走腾讯，成分股对标头部行业ETF季报重仓，东财仅保留板块资金流 ──
 const QT_BATCH_SIZE = 70;
 const FETCH_TIMEOUT = 6000;
 
@@ -83,13 +83,24 @@ async function fetchEmJson(url) {
 }
 
 // ── 腾讯行情批量接口：几乎不限流，单次可查 60~80 只 ──
-// 按 A 股代码段直接判交易所，避免东财个别标的 f13 错标（如 001289 曾返回 f13=1）
+// 按代码与市场判交易所（支持沪/深/北及港股通标的；港股实时行情走 r_hk，日K走 hk）
+function isHkStock(f12, f13) {
+  return Number(f13) === 116 || /^\d{5}$/.test(String(f12 || ''));
+}
+
 function toQtCode(f12, f13) {
   const code = String(f12 || '');
+  if (isHkStock(code, f13)) return 'r_hk' + code.padStart(5, '0');
   if (/^(6|900)/.test(code)) return 'sh' + code;
   if (/^[023]/.test(code)) return 'sz' + code;
   if (/^[489]/.test(code)) return 'bj' + code;
   return (f13 === 1 ? 'sh' : f13 === 0 ? 'sz' : 'bj') + code;
+}
+
+function toKlineCode(f12, f13) {
+  const code = String(f12 || '');
+  if (isHkStock(code, f13)) return 'hk' + code.padStart(5, '0');
+  return toQtCode(code, f13);
 }
 
 async function fetchTencentChunk(codes) {
@@ -167,7 +178,7 @@ function lastSessionEnd(now = Date.now()) {
 // ── 本地缓存 ──
 // 交易时段内 1 分钟；非交易时段行情压根不动，缓存只要取自上一次收盘
 // 之后就一直算新鲜，不用再拉。点刷新按钮永远强制拉新。
-const CACHE_KEY = 'a-sector-cache-v1';
+const CACHE_KEY = 'a-sector-cache-v3';
 const CACHE_TTL = 60 * 1000;
 
 function cacheFresh(ts, now = Date.now(), ttl = CACHE_TTL) {
@@ -282,29 +293,43 @@ const ALL_BKS = Object.keys(CUSTOM_SECTORS);
 const SECIDS = ALL_BKS.map(k => '90.' + k).join(',');
 const SECTOR_FLOW_URL = `https://push2delay.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&fields=f12,f14,f3,f4,f6,f62,f8,f20&secids=${SECIDS}`;
 
-// ── 成分股名单长缓存（解耦「名单」与「实时行情」） ──
-// 板块前 10 大市值成分股名单变动极慢，持久化保存 7 天；实时行情全部走腾讯批量接口。
-const ROSTER_KEY = 'a-sector-roster-v1';
-const ROSTER_TTL = 7 * 86400 * 1000;
-const ROSTER_SYNC_LIMIT = 3; // 每次打开最多静默增量刷新 3 个过期板块，遇失败即熔断
+// ── 成分股名单长缓存（对标头部行业/主题 ETF 季报前十大重仓股 + 持仓权重） ──
+// 基金季报按季更新，本地持久化保存 14 天；实时行情与走势图全部走腾讯接口。
+const ROSTER_KEY = 'a-sector-roster-v3';
+const ROSTER_TTL = 14 * 86400 * 1000;
+const ROSTER_SYNC_LIMIT = 4; // 每次打开最多静默增量刷新 4 个过期板块，遇失败即熔断
 
-const rosterMap = {}; // bk -> { items: [[f12, f13, f14], ...], ts }
+const rosterMap = {}; // bk -> { items: [[f12, f13, f14, weight], ...], ts, reportDate, etfCode }
 
 function initRoster() {
+  const baseTs = typeof DEFAULT_ROSTER_TS === 'number' ? DEFAULT_ROSTER_TS : 0;
+  const baseReport = typeof DEFAULT_ROSTER_REPORT === 'string' ? DEFAULT_ROSTER_REPORT : '';
   if (typeof DEFAULT_ROSTER !== 'undefined') {
-    const baseTs = typeof DEFAULT_ROSTER_TS === 'number' ? DEFAULT_ROSTER_TS : 0;
     for (const [bk, items] of Object.entries(DEFAULT_ROSTER)) {
-      if (Array.isArray(items) && items.length) rosterMap[bk] = { items, ts: baseTs };
+      const etfCode = typeof SECTOR_ETFS !== 'undefined' ? SECTOR_ETFS[bk]?.code : '';
+      if (Array.isArray(items) && items.length) {
+        rosterMap[bk] = { items, ts: baseTs, reportDate: baseReport, etfCode };
+      }
     }
   }
   try {
     const saved = JSON.parse(localStorage.getItem(ROSTER_KEY) || 'null');
     if (saved && typeof saved === 'object') {
       for (const [bk, entry] of Object.entries(saved)) {
-        if (Array.isArray(entry?.items) && entry.items.length) {
-          // 本地记录更新于内置名单才覆盖
+        const expectedCode = typeof SECTOR_ETFS !== 'undefined' ? SECTOR_ETFS[bk]?.code : '';
+        if (
+          expectedCode &&
+          Array.isArray(entry?.items) && entry.items.length &&
+          entry.etfCode === expectedCode
+        ) {
+          // 同一只 ETF 且本地记录更新于内置名单才覆盖；精选池（无 code）始终以内置为准
           if (!rosterMap[bk] || (entry.ts || 0) >= rosterMap[bk].ts) {
-            rosterMap[bk] = { items: entry.items, ts: entry.ts || 0 };
+            rosterMap[bk] = {
+              items: entry.items,
+              ts: entry.ts || 0,
+              reportDate: entry.reportDate || baseReport,
+              etfCode: entry.etfCode,
+            };
           }
         }
       }
@@ -316,28 +341,57 @@ function saveRoster() {
   try { localStorage.setItem(ROSTER_KEY, JSON.stringify(rosterMap)); } catch {}
 }
 
+function applyEtfOverrides(etf, items) {
+  let list = items.slice();
+  if (Array.isArray(etf?.exclude) && etf.exclude.length) {
+    const ex = new Set(etf.exclude.map(String));
+    list = list.filter(it => !ex.has(String(it[0])));
+  }
+  if (Array.isArray(etf?.pin) && etf.pin.length) {
+    const existing = new Set(list.map(it => String(it[0])));
+    const toAdd = etf.pin.filter(p => !existing.has(String(p[0])));
+    if (toAdd.length) list = [...toAdd, ...list];
+  }
+  return list.sort((a, b) => (Number(b[3]) || 0) - (Number(a[3]) || 0)).slice(0, 10);
+}
+
 async function fetchRosterOne(bk) {
-  const url = `https://push2delay.eastmoney.com/api/qt/clist/get?pn=1&pz=10&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f20&fs=b:${bk}+f:!50&fields=f2,f3,f12,f13,f14,f20&_=${Date.now()}`;
-  const json = await fetchEmJson(url);
-  const diff = json?.data?.diff || [];
-  if (!diff.length) throw new Error('empty roster');
+  const etf = typeof SECTOR_ETFS !== 'undefined' ? SECTOR_ETFS[bk] : null;
+  if (!etf?.code) throw new Error('no mapped etf');
+  const url = `https://fundmobapi.eastmoney.com/FundMNewApi/FundMNInverstPosition?FCODE=${etf.code}&deviceid=1&plat=Android&product=EFund&version=6.2.8`;
+  const res = await fetchWithTimeout(url);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const json = await res.json();
+  const stocks = (json?.Datas?.fundStocks || []).filter(s => s?.GPDM && s?.GPJC).slice(0, 10);
+  if (!stocks.length) throw new Error('empty etf holdings');
+  const rawItems = stocks.map(s => [
+    String(s.GPDM).trim(),
+    Number(s.NEWTEXCH),
+    String(s.GPJC).trim(),
+    Number(s.JZBL) || 0,
+  ]);
+  const items = applyEtfOverrides(etf, rawItems);
+  const prevSig = JSON.stringify(rosterMap[bk]?.items || []);
   rosterMap[bk] = {
-    items: diff.map(s => [String(s.f12), Number(s.f13), String(s.f14 || '')]),
+    items,
     ts: Date.now(),
+    reportDate: String(json?.Expansion || ''),
+    etfCode: etf.code,
   };
   saveRoster();
-  return diff;
+  return { items, changed: JSON.stringify(items) !== prevSig };
 }
 
 let rosterSyncing = false;
 
-// 低频增量同步缺失或超过 7 天的成分股名单：串行 + 间隔 + 首次失败即熔断
+// 低频增量同步缺失或超过 14 天的 ETF 季报前十大持仓：串行 + 间隔 + 首次失败即熔断
 async function syncStaleRostersInBackground() {
   if (rosterSyncing) return;
   const now = Date.now();
-  const missing = ALL_BKS.filter(bk => !rosterMap[bk]?.items?.length);
+  const syncable = bk => !!(typeof SECTOR_ETFS !== 'undefined' && SECTOR_ETFS[bk]?.code);
+  const missing = ALL_BKS.filter(bk => syncable(bk) && !rosterMap[bk]?.items?.length);
   const stale = ALL_BKS
-    .filter(bk => rosterMap[bk]?.items?.length && now - (rosterMap[bk].ts || 0) > ROSTER_TTL)
+    .filter(bk => syncable(bk) && rosterMap[bk]?.items?.length && now - (rosterMap[bk].ts || 0) > ROSTER_TTL)
     .sort((a, b) => (rosterMap[a].ts || 0) - (rosterMap[b].ts || 0))
     .slice(0, ROSTER_SYNC_LIMIT);
   const queue = [...missing, ...stale];
@@ -348,20 +402,18 @@ async function syncStaleRostersInBackground() {
   try {
     for (const bk of queue) {
       try {
-        const diff = await fetchRosterOne(bk);
-        // 缺失板块首次补齐时直接回填行情并刷新视图
-        if (missing.includes(bk)) {
-          stockCache[bk] = diff;
-          weightedChgMap[bk] = calcWeightedChg(diff);
+        const { changed } = await fetchRosterOne(bk);
+        if (missing.includes(bk) || changed) {
+          delete chartCache[bk];
+          await fetchAllWeightedFromTencent([bk]);
           paintRowChg(bk);
-          if (expandedSet.has(bk)) renderStockPanel(bk, diff);
+          if (expandedSet.has(bk)) renderStockPanel(bk, stockCache[bk] || []);
           updatedAny = true;
         }
       } catch {
-        // 东财一拒连立刻熔断，保护剩余额度，下次再接着补
         break;
       }
-      await new Promise(r => setTimeout(r, 600));
+      await new Promise(r => setTimeout(r, 400));
     }
     if (updatedAny) {
       render();
@@ -381,19 +433,20 @@ let rawData = [];
 const stockCache = {};
 const expandedSet = new Set();
 
-// 板块涨幅按前 10 大市值成分股加权后的结果，bk -> pct | null
+// 板块涨幅按对标 ETF 前十大重仓股持仓权重加权后的结果，bk -> pct | null
 const weightedChgMap = {};
 
-// 东财板块自带的 f3 是成分股等权算术平均，小市值蹭概念股和龙头同权，
-// 会出现龙头大跌但板块显示上涨。这里改用前 10 大市值成分股做市值加权，
-// 口径与基估宝等指数类应用一致（CPO 实测：等权 +2.13%，前10加权 -1.03%）。
+// 优先按 ETF 季报持仓权重加权（自带单股权重上限，贴合指数与公募投研口径），无权重时回退市值加权。
 function calcWeightedChg(stocks) {
+  const list = stocks || [];
+  const useWeight = list.some(s => Number(s.weight) > 0);
   let num = 0, den = 0;
-  (stocks || []).forEach(s => {
-    const chg = Number(s.f3), mv = Number(s.f20);
-    if (!isFinite(chg) || !isFinite(mv) || mv <= 0) return;
-    num += chg * mv;
-    den += mv;
+  list.forEach(s => {
+    const chg = Number(s.f3);
+    const w = useWeight ? Number(s.weight) : Number(s.f20);
+    if (!isFinite(chg) || !isFinite(w) || w <= 0) return;
+    num += chg * w;
+    den += w;
   });
   return den > 0 ? num / den : null;
 }
@@ -418,19 +471,21 @@ async function fetchAllWeightedFromTencent(bks) {
   bks.forEach(bk => {
     const items = rosterMap[bk]?.items;
     if (!items?.length) return;
-    const stocks = items.map(([f12, f13, f14]) => {
+    const stocks = items.map(([f12, f13, f14, weight]) => {
+      const w = Number(weight) || 0;
       const p = qtMap[toQtCode(f12, f13)];
-      if (!p) return { f12, f13, f14, f2: undefined, f3: NaN, f20: 0 };
+      if (!p) return { f12, f13, f14, f2: undefined, f3: NaN, f20: 0, weight: w };
       const rawPrice = Number(p[3]);
       const prevClose = Number(p[4]);
       const price = rawPrice > 0 ? rawPrice : (prevClose > 0 ? prevClose : undefined);
       const chg = p[32] !== '' && p[32] != null ? Number(p[32]) : NaN;
-      // 腾讯 p[45] 为总市值（亿元），统一换算成元与东财口径一致
+      // 腾讯 p[45] 为总市值（亿元），统一换算成元供兜底使用
       const mv = Number(p[45]) > 0 ? Number(p[45]) * 1e8 : 0;
-      return { f12, f13, f14: p[1] || f14, f2: price, f3: chg, f20: mv };
+      return { f12, f13, f14: p[1] || f14, f2: price, f3: chg, f20: mv, weight: w };
     });
-    // 按最新总市值降序展示，保持与原 fid=f20 顺序一致
-    stocks.sort((a, b) => (b.f20 || 0) - (a.f20 || 0));
+    // 按 ETF 持仓权重降序展示，无权重时按总市值降序
+    const hasWeight = stocks.some(s => s.weight > 0);
+    stocks.sort((a, b) => hasWeight ? (b.weight - a.weight) : ((b.f20 || 0) - (a.f20 || 0)));
     stockCache[bk] = stocks;
     weightedChgMap[bk] = calcWeightedChg(stocks);
     if (weightedChgMap[bk] != null) ready++;
@@ -438,7 +493,7 @@ async function fetchAllWeightedFromTencent(bks) {
   return ready;
 }
 
-// ── 走势图：优先用腾讯前 10 龙头前复权日线按动态市值加权合成（0 东财限流，与列表加权口径一致） ──
+// ── 走势图：用腾讯前十大重仓股前复权日线按 ETF 持仓权重漂移合成（0 东财限流，与列表加权口径一致） ──
 // 一次拉取近 1 年（~260 交易日）并持久化缓存，切换 1月/3月/半年/1年 全本地切片，0 请求瞬切。
 const CHART_RANGES = [
   { label: '1月',  type: 'hist', days: 35 },
@@ -446,7 +501,7 @@ const CHART_RANGES = [
   { label: '半年', type: 'hist', days: 185 },
   { label: '1年',  type: 'hist', days: 370 },
 ];
-const CHART_CACHE_KEY = 'a-sector-chart-cache-v2';
+const CHART_CACHE_KEY = 'a-sector-chart-cache-v4';
 const CHART_CACHE_TTL = 10 * 60 * 1000;
 const CHART_CACHE_MAX = 26;
 const QT_KLINE_DAYS = 265;
@@ -510,9 +565,9 @@ async function fetchTencentStockKline(qtCode) {
   return entry;
 }
 
-// 链式动态市值加权指数合成：
-// 设近一年总股本近似稳定，第 t-1 日市值正比于前复权价，故 w_i(t-1) = mv_now * (close_i[t-1] / latestClose_i)。
-// 仅用同时在 t 与 t-1 日有收盘价的成分股算当日加权涨跌幅并累乘，次新股上市/个股停牌均平滑无跳变。
+// 链式动态权重指数合成：
+// 以 ETF 持仓权重（无权重时回退市值）为基准，第 t-1 日权重随前复权价自然漂移 w_i(t-1) = baseW_i * (close_i[t-1] / latestClose_i)，
+// 币种无关（支持 A+H 混合持仓）；仅用同时在 t 与 t-1 日有收盘价的成分股算当日加权涨跌幅并累乘，次新股/停牌/两地休市均平滑无跳变。
 async function fetchSectorKlineFromTencent(bk) {
   const items = rosterMap[bk]?.items;
   if (!items?.length) return [];
@@ -521,12 +576,14 @@ async function fetchSectorKlineFromTencent(bk) {
   (stockCache[bk] || []).forEach(s => {
     if (s.f12 && Number(s.f20) > 0) mvByCode[s.f12] = Number(s.f20);
   });
+  const useWeight = items.some(it => Number(it[3]) > 0);
 
   const settled = await Promise.allSettled(
-    items.map(async ([f12, f13]) => {
-      const qtCode = toQtCode(f12, f13);
-      const kl = await fetchTencentStockKline(qtCode);
-      return { map: kl.map, latestClose: kl.latestClose, mv: mvByCode[f12] || 0 };
+    items.map(async ([f12, f13, , weight]) => {
+      const klineCode = toKlineCode(f12, f13);
+      const kl = await fetchTencentStockKline(klineCode);
+      const baseW = useWeight ? (Number(weight) || 0) : (mvByCode[f12] || 0);
+      return { map: kl.map, latestClose: kl.latestClose, baseW };
     })
   );
 
@@ -535,7 +592,7 @@ async function fetchSectorKlineFromTencent(bk) {
     .map(r => r.value);
   if (!series.length) return [];
 
-  const hasMv = series.some(s => s.mv > 0);
+  const hasW = series.some(s => s.baseW > 0);
   const dateSet = new Set();
   series.forEach(s => { for (const d of s.map.keys()) dateSet.add(d); });
   const dates = [...dateSet].sort();
@@ -549,7 +606,7 @@ async function fetchSectorKlineFromTencent(bk) {
     for (const s of series) {
       const c0 = s.map.get(prevD), c1 = s.map.get(curD);
       if (!c0 || !c1) continue;
-      const w = hasMv && s.mv > 0 && s.latestClose > 0 ? s.mv * (c0 / s.latestClose) : 1;
+      const w = hasW && s.baseW > 0 && s.latestClose > 0 ? s.baseW * (c0 / s.latestClose) : 1;
       num += w * (c1 / c0 - 1);
       den += w;
     }
@@ -797,15 +854,26 @@ function renderStockPanel(bk, stocks) {
     return;
   }
 
-  panel.innerHTML = stocks.map(s => {
+  const etf = typeof SECTOR_ETFS !== 'undefined' ? SECTOR_ETFS[bk] : null;
+  const reportDate = rosterMap[bk]?.reportDate || (typeof DEFAULT_ROSTER_REPORT !== 'undefined' ? DEFAULT_ROSTER_REPORT : '');
+  const pinTag = etf?.pin?.length ? ' + 新股龙头' : '';
+  const metaHtml = etf
+    ? `<div class="stock-meta"><span>${etf.code ? `对标 ${etf.name} (${etf.code})${pinTag}` : etf.name}</span><span>${etf.code ? (reportDate ? `${reportDate} 重仓` : '') : (etf.note || '')}</span></div>`
+    : '';
+
+  panel.innerHTML = metaHtml + stocks.map(s => {
     const chg = Number(s.f3);
     const isUp = chg > 0;
     const cls = isNaN(chg) || chg === 0 ? 'flat' : isUp ? 'up' : 'down';
     const chgText = isNaN(chg) ? '—' : (isUp ? '+' : '') + chg.toFixed(2) + '%';
     const price = s.f2 !== undefined && isFinite(Number(s.f2)) ? Number(s.f2).toFixed(2) : '—';
+    const weight = Number(s.weight) > 0 ? Number(s.weight).toFixed(1) + '%' : '';
     const code = s.f12 || '';
     let exchange, exCls;
-    if (/^(6|900)/.test(code)) {
+    if (isHkStock(code, s.f13)) {
+      exchange = '港';
+      exCls = 'ex-hk';
+    } else if (/^(6|900)/.test(code)) {
       exchange = code.startsWith('688') ? '科创' : '沪';
       exCls = code.startsWith('688') ? 'ex-star' : 'ex-sh';
     } else if (/^[023]/.test(code)) {
@@ -820,6 +888,7 @@ function renderStockPanel(bk, stocks) {
         <span class="stock-exchange ${exCls}">${exchange}</span>
         <span class="stock-code">${code || '—'}</span>
         <span class="stock-name">${s.f14 || '—'}</span>
+        <span class="stock-weight" title="ETF持仓占比">${weight}</span>
         <span class="stock-price">${price}</span>
         <span class="stock-chg ${cls}">${chgText}</span>
       </div>`;
@@ -845,14 +914,10 @@ async function toggleStocks(bk, btn) {
     panel.innerHTML = '<div class="stock-empty">加载中…</div>';
     try {
       if (!rosterMap[bk]?.items?.length) {
-        const diff = await fetchRosterOne(bk);
-        stockCache[bk] = diff;
-        weightedChgMap[bk] = calcWeightedChg(diff);
-        paintRowChg(bk);
-      } else {
-        await fetchAllWeightedFromTencent([bk]);
-        paintRowChg(bk);
+        await fetchRosterOne(bk);
       }
+      await fetchAllWeightedFromTencent([bk]);
+      paintRowChg(bk);
       renderStockPanel(bk, stockCache[bk] || []);
     } catch {
       panel.innerHTML = '<div class="stock-empty error">加载失败</div>';
